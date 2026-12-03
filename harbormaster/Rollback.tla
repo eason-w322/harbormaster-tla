@@ -5,12 +5,8 @@ EXTENDS Integers, FiniteSets
 
 \* Constants
 Servers == {"s1", "s2", "s3"}   \* N = 2F + 1
-F       == 1                    \* max servers that lose memory
+F       == 1                    \* max servers failed at the same time
 MaxSeq  == 3                    \* max log entries
-
-\* TRUE:  at most F servers ever crash (each crash wipes TEE memory)
-\* FALSE: at most F servers down at once, but crashes can repeat
-BoundTotalCrashes == FALSE
 
 \* Messages
 AppendMsg(i)  == [type |-> "append", seq |-> i]
@@ -30,8 +26,8 @@ VARIABLES
 
 vars == <<n, ci, disk, mem, msgs, up, canVote, detected, attacked>>
 
-Down        == {s \in Servers : ~up[s]}
-EverCrashed == {s \in Servers : ~up[s] \/ ~canVote[s]}
+\* Failed: down, or restarted but not yet reconfigured (can't vote)
+Failed == {s \in Servers : ~up[s] \/ ~canVote[s]}
 
 Init ==
     /\ n = 0
@@ -40,6 +36,7 @@ Init ==
     /\ mem      = [s \in Servers |-> 0]
     /\ msgs     = {}
     /\ up       = [s \in Servers |-> TRUE]
+    
     /\ canVote  = [s \in Servers |-> TRUE]
     /\ detected = FALSE
     /\ attacked = FALSE
@@ -100,18 +97,18 @@ Drop ==
     /\ \E m \in msgs: msgs' = msgs \ {m}
     /\ UNCHANGED <<n, ci, disk, mem, up, canVote, detected, attacked>>
 
-\* Server crashes; its TEE memory is lost
+\* Server crashes; its TEE memory is lost. At most F servers are failed
+\* at the same time; crashing an already-failed server adds no failure.
 Crash(s) ==
     /\ up[s]
-    /\ IF BoundTotalCrashes
-          THEN canVote[s] /\ Cardinality(EverCrashed) < F
-          ELSE Cardinality(Down) < F
+    /\ s \in Failed \/ Cardinality(Failed) < F
     /\ up'  = [up  EXCEPT ![s] = FALSE]
     /\ mem' = [mem EXCEPT ![s] = 0]
     /\ UNCHANGED <<n, ci, disk, msgs, canVote, detected, attacked>>
 
 \* Server restarts: reloads from disk (possibly rolled back) and gets a
-\* new key that workers do not accept, so it can't vote (Sec. 4.3)
+\* new key that workers do not accept. It stays failed and can't vote
+\* until reconfiguration, which is not modeled (Sec. 4.3)
 Restart(s) ==
     /\ ~up[s]
     /\ up'      = [up      EXCEPT ![s] = TRUE]
