@@ -5,19 +5,48 @@ Formal models of the rollback-detection protocol from
 > Shubham Mishra, Alexander Thomas, Nurzhan Abdrassilov, Kaiyuan Chen, Natacha Crooks, John Kubiatowicz.
 > **HarborMaster: Rollback Detection for Trusted Distributed Computing.** PVLDB 19(9): 2126–2139, 2026.
 
-The protocol is specified in pure TLA+ and checked exhaustively with the TLC model checker. The model is built in stages: each stage is a separate spec that extends the previous one, so every stage stays a self-contained, checked result.
+The protocol is specified in pure TLA+ and checked exhaustively with the TLC model checker. The model is built in stages. Each stage is a separate, self-contained spec with its own checked result. The goal is to check whether the paper's claims hold, not to make the models pass.
 
 ---
 
 ## TL;DR
 
-| Stage | Spec | What it adds | Result |
+| Stage | Spec | What it models | Result |
 |---|---|---|---|
 | 1 | `RDCommit.tla` | Logging and RD-Commit on f+1 votes (§4.2) | ✅ Holds (227 states) |
 | 1b | `RDCommitFaults.tla` | + message loss, crashes, restarts | ✅ Holds (3,081,312 states) |
-| 2a | `Rollback.tla` | + storage-server rollback attacks and detection (§3.3, §4.3) | ❌ **Silent loss under the paper's crash assumption.** ✅ Holds under a stronger one. |
+| 2a | `Rollback.tla` | + storage-server rollback attacks and detection (§3.3, §4.3) | ✅ Holds with at most f simultaneous failures (93,512 states) |
+| 3 | `Auditor.tla` | Vector clocks, causal delivery, `max` merge, auditor replay (§4.4) | ✅ Holds (4,233,775 states) |
+| 3b | `WorkerRestartBug.tla` | Worker restart (§4.5) **exactly as the paper describes it** | ❌ **`ReadsMatch` violated in 6 steps** |
+| 3b | `WorkerRestartFix.tla` | §4.5 plus the authors' two-part fix | ✅ Holds (202,500 states) |
 
-**Main finding.** With at most *f* storage servers down *at any given time* (§3.1), TLC finds a 10-step trace in which the f+1 servers that voted for a committed entry crash **one after another**, each having its disk rolled back. Every restart wipes TEE memory, so the entry ends up on no disk, provable by no running server, and undetected. The guarantee holds if at most *f* servers **ever** lose their memory. The auditor and reconfiguration, which are not modeled yet, may close this gap.
+### Main finding: a gap in the worker-restart protocol (§4.5)
+
+A worker applies updates received from other workers to its key-value store and its vector clock, but only its **own** operations are written to its log. §4.5 recovers a restarted worker's state from the log. After an honest crash and restart, the recovered vector clock can therefore be **behind** the store.
+
+A later read then returns a value that looks too new for its clock. The auditor sees a causality violation and reports a **rollback that never happened** (a false alarm, which violates the auditor's no-false-positive property, Invariant 3).
+
+Shortest trace TLC found (two workers `w1`, `w2`):
+
+1. `w1` writes value 1.
+2. `w2` receives that update. Its store and vector clock advance, but nothing is logged.
+3. `w2` crashes.
+4. `w2` restarts. It recovers its vector clock from its latest log entry, which predates the update it received.
+5. `w2` reads. The read returns 1, but its logged clock says it has not seen `w1`'s write. `ReadsMatch` fails.
+
+The authors (Shubham Mishra) confirmed the issue and proposed a two-part fix:
+
+1. Whenever a worker receives an update, its local vector clock and KV store are updated **atomically**.
+2. On restart, the worker asks N−f storage servers for the vector clock and takes the **max** of its local clock and the ones it receives.
+
+`WorkerRestartFix.tla` models this fix and TLC finds no violation. In earlier experiments (not saved as files), each half of the fix was necessary:
+
+- Without the atomic update, the false alarm returns (6 steps).
+- Without the storage-server clock, a restarted worker can reuse a sequence number (`NoSeqReuse` violated, 5 steps).
+
+### Retracted: an earlier claim about Stage 2a
+
+An earlier version of this README claimed that the guarantee fails under the paper's crash assumption. **That was a modeling error and is retracted.** The assumption is at most f storage servers failed *at the same time*, and a recovered server cannot vote again until reconfiguration. `Rollback.tla` now encodes exactly that (`Failed` set, see the `Crash` action), and the spec passes. With f+1 simultaneous failures it breaks, as expected.
 
 ---
 
@@ -31,7 +60,7 @@ HarborMaster's defense:
 2. Each server stores the entry only if it directly extends its chain, then replies with a **vote**.
 3. After **f + 1 votes**, the entry is **RD-Committed** (Rollback-Detectable Committed), and only then is the operation performed.
 4. Each server remembers its latest entry in **TEE memory**. If its disk is missing an entry that memory says exists, it reports a rollback.
-5. An **auditor** replays the logs to detect rollbacks of worker state through causality violations (§4.4, not modeled yet).
+5. An **auditor** replays the workers' logs and checks causal consistency to detect rollbacks of worker state (§4.4).
 
 The paper's key distinction (§3.4):
 
@@ -42,19 +71,73 @@ The paper's key distinction (§3.4):
 
 ---
 
+## What each stage checks
+
+| Spec | Properties checked | Break test (the check can fail) |
+|---|---|---|
+| `RDCommit` | `TypeOK`, `Provable` (committed implies provable) | Commit on `>= F` votes: `Provable` fails in 4 steps |
+| `RDCommitFaults` | + `ProvableByLiveServer` | F+1 servers down: fails in 7 steps |
+| `Rollback` | `TypeOK`, `Soundness` (detected implies an attack happened), `NoSilentLoss` | Commit on F votes: `NoSilentLoss` fails. F+1 simultaneous failures: fails in 9 steps. Detect without the memory guard: `Soundness` fails |
+| `Auditor` | `VCMonotonic`, `ReadsMatchWithoutAttack`, `AuditorReconstructsHonest`, `Soundness`, `Completeness` | Non-causal delivery, a non-commutative merge, or replaying only own writes each cause a false alarm |
+| `WorkerRestartBug` | `NoSeqReuse`, `VCMonotonic`, `ReadsMatch` | The spec itself is the counterexample: `ReadsMatch` fails |
+| `WorkerRestartFix` | same as above | Removing either half of the fix breaks it (see above) |
+
+Every spec was also run with a deliberately weakened rule to confirm the properties can fail. A property that cannot fail would prove nothing.
+
+---
+
+## What this does NOT cover
+
+Please read these before relying on the results.
+
+- **Small configurations.** N = 3 servers, f = 1; two workers and one key in `Auditor` and `WorkerRestart*`; a few operations (`MaxOps = 2`) and at most one worker crash. TLC checks these exhaustively, but nothing is proven for larger systems.
+- **Safety only.** No liveness is checked, for example "a rollback is eventually detected".
+- **Hash chain abstracted** as consecutive sequence numbers. Hash collisions and forged chains are out of scope.
+- **`Rollback.tla` assumption of mine.** A server votes only if `disk = mem`. A disk is modeled as a single number, so it cannot have holes. This is not stated in the paper.
+- **`Auditor.tla`**: workers' vector clocks are never rolled back there, so `VCMonotonic` is vacuous in that spec. Worker restart is handled in `WorkerRestart*`.
+- **`WorkerRestartFix` has no attacker.** It shows the fix removes the false alarm. It does **not yet show that the fix still detects real rollbacks**.
+- **Reconfiguration** and **quorum recovery** after server failures are not modeled.
+- Modeling choices are mine. Where the paper is ambiguous I chose one reading and noted it in the spec's comments.
+
+---
+
 ## Repository layout
 
 ```
 harbormaster-tla/
 ├── harbormaster/
-│   ├── RDCommit.tla         Stage 1:  logging + RD-Commit
-│   ├── RDCommit.cfg
-│   ├── RDCommitFaults.tla   Stage 1b: + message loss, crashes, restarts
-│   ├── RDCommitFaults.cfg
-│   ├── Rollback.tla         Stage 2a: + storage rollback attacks and detection
-│   ├── Rollback.cfg
-│   └── NOTES.md             Working notes and modeling decisions
+│   ├── RDCommit.tla / .cfg           Stage 1:  logging + RD-Commit
+│   ├── RDCommitFaults.tla / .cfg     Stage 1b: + message loss, crashes, restarts
+│   ├── Rollback.tla / .cfg           Stage 2a: + storage rollback attacks and detection
+│   ├── Auditor.tla / .cfg            Stage 3:  vector clocks, causal delivery, auditor
+│   ├── WorkerRestartBug.tla / .cfg   Stage 3b: §4.5 as written (violates ReadsMatch)
+│   ├── WorkerRestartFix.tla / .cfg   Stage 3b: §4.5 with the authors' fix (holds)
+│   └── NOTES.md                      Working notes
 ├── learning/
 │   └── wire/
-│       ├── WireTransfer.tla Warm-up: the learntla.com bank-transfer race in pure TLA+
-│       └── WireTransfer.cfg
+│       └── WireTransfer.tla / .cfg   Warm-up: the learntla.com bank-transfer race
+└── README.md
+```
+
+---
+
+## Running the checks
+
+Install the TLA+ extension for VS Code, or download `tla2tools.jar` from the TLA+ releases page. From the `harbormaster/` folder:
+
+```
+java -cp tla2tools.jar tlc2.TLC -workers auto -config WorkerRestartBug.cfg WorkerRestartBug.tla
+```
+
+Use the `.cfg` that matches each spec (for example `WorkerRestartBug.cfg`). In VS Code, run **TLA+: Check model with TLC** on the open spec. Add `-workers 1` when you want the shortest counterexample, because parallel runs do not always return the shortest.
+
+- `WorkerRestartBug` is **expected to fail** with `ReadsMatch` violated. That is the finding.
+- All other specs are expected to finish with "No error has been found".
+
+---
+
+## Next steps
+
+- Add an attacker to `WorkerRestartFix` and check that real rollbacks are still detected.
+- Save the two "each half of the fix is needed" experiments as variant specs.
+- Check liveness of detection.
