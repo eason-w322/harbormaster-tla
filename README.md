@@ -19,6 +19,7 @@ The protocol is specified in pure TLA+ and checked exhaustively with the TLC mod
 | 3 | `Auditor.tla` | Vector clocks, causal delivery, `max` merge, auditor replay (§4.4) | ✅ Holds (4,233,775 states) |
 | 3b | `WorkerRestartBug.tla` | Worker restart (§4.5) **exactly as the paper describes it** | ❌ **`ReadsMatch` violated in 6 steps** |
 | 3b | `WorkerRestartFix.tla` | §4.5 plus the authors' two-part fix | ✅ Holds (202,500 states) |
+| 3b | `WorkerRestartFixAttack.tla` | The fix, plus an attacker who rolls back a crashed worker's store | ✅ No false alarms, and exposed rollbacks are detected (2,245,967 states) |
 
 ### Main finding: a gap in the worker-restart protocol (§4.5)
 
@@ -43,6 +44,21 @@ The authors (Shubham Mishra) confirmed the issue and proposed a two-part fix:
 
 - Without the atomic update, the false alarm returns (6 steps).
 - Without the storage-server clock, a restarted worker can reuse a sequence number (`NoSeqReuse` violated, 5 steps).
+
+### The fix still detects real rollbacks
+
+`WorkerRestartFixAttack.tla` adds an attacker who, while a worker is down, replaces its persistent store (`val`, `lvc`) with an older state it really held. It checks two properties:
+
+- **Soundness**: the auditor flags something only if an attack happened (no false alarms).
+- **Completeness**: if a worker later returns a value older than one it already gave a client (or wrote itself), the auditor flags it.
+
+Both hold. The check is not vacuous: each weakened version below fails.
+
+- Weaken the auditor to check only `VCMonotonic`: Completeness fails in 6 steps.
+- Remove the storage-server clock from restart: sequence numbers are reused (4 steps).
+- Restart with the clock from the log only (the original bug): Soundness fails in 5 steps.
+
+**One case the auditor cannot see, and it is arguably fine.** If a worker receives an update, crashes, and is rolled back before it logs *anything* that reflects that update, the update disappears silently. Its later log is still a legal causal history, because no log entry or client answer ever showed the update. The first version of the Completeness check flagged this, so I narrowed the property to rollbacks of state the worker had already exposed. This narrowing is my modeling choice. It is worth asking the authors whether the paper intends to cover that case.
 
 ### Retracted: an earlier claim about Stage 2a
 
@@ -81,6 +97,7 @@ The paper's key distinction (§3.4):
 | `Auditor` | `VCMonotonic`, `ReadsMatchWithoutAttack`, `AuditorReconstructsHonest`, `Soundness`, `Completeness` | Non-causal delivery, a non-commutative merge, or replaying only own writes each cause a false alarm |
 | `WorkerRestartBug` | `NoSeqReuse`, `VCMonotonic`, `ReadsMatch` | The spec itself is the counterexample: `ReadsMatch` fails |
 | `WorkerRestartFix` | same as above | Removing either half of the fix breaks it (see above) |
+| `WorkerRestartFixAttack` | `NoSeqReuse`, `Soundness`, `Completeness` | See "The fix still detects real rollbacks" |
 
 Every spec was also run with a deliberately weakened rule to confirm the properties can fail. A property that cannot fail would prove nothing.
 
@@ -95,7 +112,8 @@ Please read these before relying on the results.
 - **Hash chain abstracted** as consecutive sequence numbers. Hash collisions and forged chains are out of scope.
 - **`Rollback.tla` assumption of mine.** A server votes only if `disk = mem`. A disk is modeled as a single number, so it cannot have holes. This is not stated in the paper.
 - **`Auditor.tla`**: workers' vector clocks are never rolled back there, so `VCMonotonic` is vacuous in that spec. Worker restart is handled in `WorkerRestart*`.
-- **`WorkerRestartFix` has no attacker.** It shows the fix removes the false alarm. It does **not yet show that the fix still detects real rollbacks**.
+- **Attacker in `WorkerRestartFixAttack`** can roll back only the worker's own persistent store, once per worker, to a state it really held. It cannot roll back the log on the storage servers (that is Stage 2a), forge states, or attack twice.
+- **Completeness is defined by me.** "Stale" means a read returns a value older than one the worker already returned or wrote. The paper states no formal completeness property for worker rollback.
 - **Reconfiguration** and **quorum recovery** after server failures are not modeled.
 - Modeling choices are mine. Where the paper is ambiguous I chose one reading and noted it in the spec's comments.
 
@@ -112,6 +130,7 @@ harbormaster-tla/
 │   ├── Auditor.tla / .cfg            Stage 3:  vector clocks, causal delivery, auditor
 │   ├── WorkerRestartBug.tla / .cfg   Stage 3b: §4.5 as written (violates ReadsMatch)
 │   ├── WorkerRestartFix.tla / .cfg   Stage 3b: §4.5 with the authors' fix (holds)
+│   ├── WorkerRestartFixAttack.tla / .cfg  Stage 3b: the fix plus a store-rollback attacker
 │   └── NOTES.md                      Working notes
 ├── learning/
 │   └── wire/
@@ -138,6 +157,6 @@ Use the `.cfg` that matches each spec (for example `WorkerRestartBug.cfg`). In V
 
 ## Next steps
 
-- Add an attacker to `WorkerRestartFix` and check that real rollbacks are still detected.
-- Save the two "each half of the fix is needed" experiments as variant specs.
+- Save the weakened variants (the break tests above) as separate specs.
+- Ask the authors about the unexposed-rollback case.
 - Check liveness of detection.
