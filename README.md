@@ -140,7 +140,22 @@ harbormaster-tla/
 
 ---
 
-## Running the checks
+## Reproduce everything with one command
+
+```
+./run_all.sh                      # every spec
+./run_all.sh Rollback Auditor     # only the ones you name
+```
+
+The script finds `tla2tools.jar` automatically (repo root, your home folder, or the VS Code TLA+ extension). If it can't, run `TLA_JAR=/path/to/tla2tools.jar ./run_all.sh`. It runs each spec with its `.cfg`, compares the result to the expected one, prints a table, and exits non-zero if anything differs. `WorkerRestartBug` is expected to **fail** with `ReadsMatch` violated, so that counts as a match.
+
+Timing on a 2-core machine: about 3 minutes for all specs (`Auditor` ~105 s, `WorkerRestartFixAttack` ~40 s, `RDCommitFaults` ~40 s). It is faster on more cores.
+
+The stages are checked separately. There is no single model of the whole system, because merging them would make the state space too large for TLC and would make failures hard to read. The script does not run the weakened "break test" variants, since those are not saved as files yet.
+
+---
+
+## Running a single check
 
 Install the TLA+ extension for VS Code, or download `tla2tools.jar` from the TLA+ releases page. From the `harbormaster/` folder:
 
